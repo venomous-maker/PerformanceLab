@@ -21,6 +21,7 @@
 #include <QCheckBox>
 #include <QRadioButton>
 #include <QListWidget>
+#include <QTimer>
 #include <QMap>
 #include "uicomponents.h"
 #include "testservice.h"
@@ -114,6 +115,7 @@ private:
     // Dashboard
     UiComponents::CircularGauge *cpuGauge;
     UiComponents::CircularGauge *memGauge;
+    UiComponents::CircularGauge *diskGauge;
     UiComponents::CircularGauge *errGauge;
     UiComponents::InfoPanel *systemPanel;
     QLabel *hostValue, *osValue, *kernelValue, *cpuValue, *coresValue, *uptimeValue;
@@ -126,6 +128,12 @@ private:
     QMap<QString, UiComponents::MetricCard *> m_metricCards;
     UiComponents::RealTimeGraph *latencyGraph;
     UiComponents::RealTimeGraph *throughputGraph;
+
+    // Processes
+    QTableWidget *procTable;
+    QLineEdit *procSearch;
+    QCheckBox *procAutoRefresh;
+    QTimer *m_procTimer;
 
     // Routes (multi-endpoint scenario)
     QTableWidget *routesTable;
@@ -159,6 +167,9 @@ private:
     QWidget *buildSidebar();
     QWidget *buildHeaderBar();
     QWidget *createDashboardPage();
+    QWidget *createProcessesPage();
+    void refreshProcesses();
+    void signalSelectedProcess(int sig, const QString &actionLabel);
     QWidget *createLoadTestPage();
     QWidget *createRoutesPage();
     QWidget *createNetworkPage();
