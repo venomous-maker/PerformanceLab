@@ -8,6 +8,10 @@
 #include <QButtonGroup>
 #include <QScrollBar>
 #include <QAbstractItemView>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QMessageBox>
 
 // ---------------------------------------------------------------------------
 // Per-page header text, indexed by PageId.
@@ -16,6 +20,8 @@ struct PageMeta { QString title; QString subtitle; };
 static const PageMeta kPageMeta[] = {
     {"Dashboard",  "Live system resources & test overview"},
     {"Load Test",  "Configure the load profile for your run"},
+    {"Routes",     "Define multi-endpoint scenarios & weighted traffic"},
+    {"Network",    "Virtual network & source-IP binding (owned IPs only)"},
     {"Request",    "Build and preview a single request"},
     {"Metrics",    "Real-time performance metrics"},
     {"Results",    "History of completed test runs"},
@@ -28,7 +34,9 @@ static const MetricSpec kMetricSpecs[] = {
     {"avg",    "Avg Latency", PL_ACCENT_BLUE},
     {"min",    "Min Latency", PL_ACCENT_GREEN},
     {"max",    "Max Latency", PL_ACCENT_ORANGE},
+    {"p50",    "P50 Latency", PL_ACCENT_BLUE},
     {"p95",    "P95 Latency", PL_ACCENT_PURPLE},
+    {"p99",    "P99 Latency", PL_ACCENT_PURPLE},
     {"rps",    "Throughput",  PL_ACCENT_GREEN},
     {"total",  "Requests",    PL_ACCENT_BLUE},
     {"success","Success",     PL_ACCENT_GREEN},
@@ -39,6 +47,7 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent),
       m_testService(new TestService(this)),
       m_sysMonitor(new SystemMonitor(this)),
+      m_netManager(new NetworkManager(this)),
       m_palette(Palette::dark(m_accent)) {
     setupUi();
     setWindowTitle(QString("%1 %2 — System Testing Studio").arg(PL_APP_NAME, PL_APP_VERSION));
@@ -52,6 +61,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_testService, &TestService::testFinished, this, &MainWindow::onTestFinished);
     connect(m_testService, &TestService::singleResponseReceived, this, &MainWindow::onSingleResponse);
     connect(m_sysMonitor, &SystemMonitor::snapshotReady, this, &MainWindow::onSystemSnapshot);
+
+    connect(m_netManager, &NetworkManager::log, this, &MainWindow::addLog);
+    connect(m_netManager, &NetworkManager::sourcesChanged, this, &MainWindow::refreshSourceIps);
 
     m_sysMonitor->start(1500);
 }
@@ -79,6 +91,8 @@ void MainWindow::setupUi() {
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(createDashboardPage());
     m_stack->addWidget(createLoadTestPage());
+    m_stack->addWidget(createRoutesPage());
+    m_stack->addWidget(createNetworkPage());
     m_stack->addWidget(createRequestPage());
     m_stack->addWidget(createMetricsPage());
     m_stack->addWidget(createResultsPage());
@@ -248,7 +262,7 @@ QWidget *MainWindow::createLoadTestPage() {
 
     endpointEdit = new QLineEdit("http://localhost:8080/api/test", page);
     methodCombo = new QComboBox(page);
-    methodCombo->addItems({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"});
+    methodCombo->addItems({"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"});
     threadCountSpin = new QSpinBox(page);
     threadCountSpin->setRange(1, 1024);
     threadCountSpin->setValue(8);
@@ -264,16 +278,217 @@ QWidget *MainWindow::createLoadTestPage() {
     durationSpin->setValue(60);
     durationSpin->setSuffix(" s (0=∞)");
 
+    strategyCombo = new QComboBox(page);
+    strategyCombo->addItems({"Constant", "Ramp-Up", "Spike", "Stress-to-Failure", "Soak"});
+    rampUpSpin = new QSpinBox(page);
+    rampUpSpin->setRange(0, 3600);
+    rampUpSpin->setValue(0);
+    rampUpSpin->setSuffix(" s");
+    rampUpSpin->setToolTip("Seconds to reach full load (used by Ramp-Up and Spike).");
+
     form->addRow("Endpoint URL", endpointEdit);
     form->addRow("HTTP Method", methodCombo);
     form->addRow("Worker Threads", threadCountSpin);
     form->addRow("Concurrent Users", userCountSpin);
     form->addRow("Target Load Rate", loadSpin);
     form->addRow("Test Duration", durationSpin);
+    form->addRow("Load Strategy", strategyCombo);
+    form->addRow("Ramp-Up / Spike Window", rampUpSpin);
 
     outer->addWidget(card);
     outer->addStretch();
     return page;
+}
+
+// --- Routes page (multi-endpoint scenario) -------------------------------
+QWidget *MainWindow::createRoutesPage() {
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(14);
+
+    useRoutesCheck = new QCheckBox("Use these routes for the load test (weighted traffic distribution)", page);
+    layout->addWidget(useRoutesCheck);
+
+    routesTable = new QTableWidget(0, 4, page);
+    routesTable->setHorizontalHeaderLabels({"Name", "Method", "URL", "Weight"});
+    QHeaderView *rh = routesTable->horizontalHeader();
+    rh->setSectionResizeMode(0, QHeaderView::Interactive);
+    rh->setSectionResizeMode(1, QHeaderView::Fixed);
+    rh->setSectionResizeMode(2, QHeaderView::Stretch);
+    rh->setSectionResizeMode(3, QHeaderView::Fixed);
+    routesTable->setColumnWidth(0, 160);
+    routesTable->setColumnWidth(1, 120);
+    routesTable->setColumnWidth(3, 80);
+    // Give rows enough height so the embedded method combo isn't clipped.
+    routesTable->verticalHeader()->setDefaultSectionSize(40);
+    routesTable->verticalHeader()->setVisible(false);
+    routesTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    routesTable->setAlternatingRowColors(true);
+    layout->addWidget(routesTable, 1);
+
+    QHBoxLayout *actions = new QHBoxLayout();
+    QPushButton *addRoute = new QPushButton("+ Add Route", page);
+    addRoute->setObjectName("addFieldButton");
+    QPushButton *removeRoute = new QPushButton("Remove Selected", page);
+    QPushButton *importBtn = new QPushButton("⬆ Import Scenario…", page);
+    QPushButton *exportBtn = new QPushButton("⬇ Export Scenario…", page);
+
+    connect(addRoute, &QPushButton::clicked, this, [this]() { addRouteRow(); });
+    connect(removeRoute, &QPushButton::clicked, this, [this]() {
+        const int row = routesTable->currentRow();
+        if (row >= 0) routesTable->removeRow(row);
+    });
+    connect(importBtn, &QPushButton::clicked, this, &MainWindow::importScenario);
+    connect(exportBtn, &QPushButton::clicked, this, &MainWindow::exportScenario);
+
+    actions->addWidget(addRoute);
+    actions->addWidget(removeRoute);
+    actions->addStretch();
+    actions->addWidget(importBtn);
+    actions->addWidget(exportBtn);
+    layout->addLayout(actions);
+
+    // Seed with one example route.
+    addRouteRow("Fetch Data", "GET", "http://localhost:8080/api/data", 70);
+    return page;
+}
+
+// --- Network page (virtual network / source-IP binding) ------------------
+QWidget *MainWindow::createNetworkPage() {
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(16);
+
+    // --- Binding configuration card ---
+    auto *bindCard = new QFrame(page);
+    bindCard->setObjectName("card");
+    auto *bindLayout = new QVBoxLayout(bindCard);
+    bindLayout->setContentsMargins(20, 20, 20, 20);
+
+    QLabel *bindTitle = new QLabel("SOURCE-IP BINDING", bindCard);
+    bindTitle->setObjectName("panelTitle");
+    bindLayout->addWidget(bindTitle);
+
+    bindEnabledCheck = new QCheckBox("Emit each request from a selected source IP (owned by this host)", bindCard);
+    bindLayout->addWidget(bindEnabledCheck);
+
+    QFormLayout *bindForm = new QFormLayout();
+    bindForm->setHorizontalSpacing(24);
+    bindForm->setVerticalSpacing(12);
+    netModeCombo = new QComboBox(bindCard);
+    netModeCombo->addItems({"Host", "Bridged", "Internal"});
+    netModeCombo->setToolTip("Host: use existing host IPs.\n"
+                             "Bridged: macvlan with its own DHCP IP on your LAN.\n"
+                             "Internal: secondary IP aliases (optionally NAT'd for egress).");
+    rotationCombo = new QComboBox(bindCard);
+    rotationCombo->addItems({"Round-robin", "Random"});
+    bindForm->addRow("Network Mode", netModeCombo);
+    bindForm->addRow("IP Rotation", rotationCombo);
+    bindLayout->addLayout(bindForm);
+
+    QLabel *ipLabel = new QLabel("Source IPs (tick the ones to emit traffic from):", bindCard);
+    ipLabel->setObjectName("sectionLabel");
+    bindLayout->addWidget(ipLabel);
+
+    sourceIpList = new QListWidget(bindCard);
+    sourceIpList->setMinimumHeight(140);
+    bindLayout->addWidget(sourceIpList);
+
+    QPushButton *refreshIps = new QPushButton("↻ Refresh IPs", bindCard);
+    bindLayout->addWidget(refreshIps, 0, Qt::AlignLeft);
+    connect(refreshIps, &QPushButton::clicked, this, &MainWindow::refreshSourceIps);
+
+    layout->addWidget(bindCard);
+
+    // --- Virtual interface provisioning card (privileged) ---
+    QFrame *provCard = new QFrame(page);
+    provCard->setObjectName("card");
+    QVBoxLayout *provLayout = new QVBoxLayout(provCard);
+    provLayout->setContentsMargins(20, 20, 20, 20);
+
+    QLabel *provTitle = new QLabel("VIRTUAL INTERFACES  (root via pkexec)", provCard);
+    provTitle->setObjectName("panelTitle");
+    provLayout->addWidget(provTitle);
+
+    netHelperLabel = new QLabel(provCard);
+    netHelperLabel->setObjectName("infoKey");
+    netHelperLabel->setWordWrap(true);
+    provLayout->addWidget(netHelperLabel);
+
+    QFormLayout *provForm = new QFormLayout();
+    provForm->setHorizontalSpacing(24);
+    provForm->setVerticalSpacing(12);
+    ifaceCombo = new QComboBox(provCard);
+    ifaceCombo->addItems(NetworkManager::physicalInterfaces());
+    provForm->addRow("Parent Interface", ifaceCombo);
+
+    macvlanNameEdit = new QLineEdit("pl_mv0", provCard);
+    QPushButton *makeMacvlan = new QPushButton("Bridged: create macvlan + DHCP", provCard);
+    QHBoxLayout *mvRow = new QHBoxLayout();
+    mvRow->addWidget(macvlanNameEdit, 1);
+    mvRow->addWidget(makeMacvlan);
+    provForm->addRow("macvlan Name", mvRow);
+
+    aliasCidrEdit = new QLineEdit("10.77.0.10/24", provCard);
+    auto addAlias = new QPushButton("Internal: add IP alias", provCard);
+    auto enableNat = new QPushButton("Enable NAT egress", provCard);
+    auto aliasRow = new QHBoxLayout();
+    aliasRow->addWidget(aliasCidrEdit, 1);
+    aliasRow->addWidget(addAlias);
+    aliasRow->addWidget(enableNat);
+    provForm->addRow("Alias CIDR", aliasRow);
+    provLayout->addLayout(provForm);
+
+    QPushButton *teardown = new QPushButton("⨯ Tear down everything created", provCard);
+    teardown->setObjectName("stopButton");
+    provLayout->addWidget(teardown, 0, Qt::AlignLeft);
+
+    connect(makeMacvlan, &QPushButton::clicked, this, [this]() {
+        m_netManager->createMacvlan(ifaceCombo->currentText(), macvlanNameEdit->text().trimmed());
+    });
+    connect(addAlias, &QPushButton::clicked, this, [this]() {
+        m_netManager->addAlias(ifaceCombo->currentText(), aliasCidrEdit->text().trimmed());
+    });
+    connect(enableNat, &QPushButton::clicked, this, [this]() {
+        m_netManager->enableNat(ifaceCombo->currentText(), aliasCidrEdit->text().trimmed());
+    });
+    connect(teardown, &QPushButton::clicked, this, [this]() { m_netManager->teardownAll(); });
+
+    layout->addWidget(provCard);
+    layout->addStretch();
+
+    scroll->setWidget(page);
+
+    refreshSourceIps();
+    const QString helper = NetworkManager::privilegeHelper();
+    netHelperLabel->setText(helper.isEmpty()
+        ? "⚠ No pkexec/sudo found — virtual-interface provisioning is unavailable. "
+          "You can still bind to IPs the host already has."
+        : QString("Privileged steps run via '%1'. All addresses stay owned by this host — "
+                  "no source-address spoofing.").arg(helper));
+    return scroll;
+}
+
+void MainWindow::refreshSourceIps() {
+    if (!sourceIpList) return;
+    // Preserve currently-checked IPs across a refresh.
+    QStringList checked;
+    for (int i = 0; i < sourceIpList->count(); ++i)
+        if (sourceIpList->item(i)->checkState() == Qt::Checked)
+            checked << sourceIpList->item(i)->text();
+
+    sourceIpList->clear();
+    for (const QString &ip : NetworkManager::localIPv4(true)) {
+        auto *item = new QListWidgetItem(ip, sourceIpList);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(checked.contains(ip) ? Qt::Checked : Qt::Unchecked);
+    }
 }
 
 // --- Request page (Postman-style) ---------------------------------------
@@ -290,7 +505,7 @@ QWidget *MainWindow::createRequestPage() {
     urlLayout->setContentsMargins(12, 12, 12, 12);
 
     QComboBox *reqMethod = new QComboBox(page);
-    reqMethod->addItems({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"});
+    reqMethod->addItems({"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"});
     reqMethod->setObjectName("methodBadge");
     reqMethod->setFixedWidth(110);
     // Keep the request method mirrored into the shared methodCombo for runs.
@@ -333,14 +548,62 @@ QWidget *MainWindow::createRequestPage() {
     QWidget *bodyTab = new QWidget(page);
     QVBoxLayout *bodyLayout = new QVBoxLayout(bodyTab);
     bodyTypeCombo = new QComboBox(bodyTab);
-    bodyTypeCombo->addItems({"None", "JSON", "Raw Text", "Form URL-Encoded"});
+    bodyTypeCombo->addItems({"None", "JSON", "Raw Text", "Form URL-Encoded",
+                             "Multipart Form", "Binary File"});
     bodyTypeCombo->setCurrentText("JSON");
     bodyTypeCombo->setFixedWidth(200);
+    bodyLayout->addWidget(bodyTypeCombo, 0, Qt::AlignLeft);
+
+    bodyStack = new QStackedWidget(bodyTab);
+
+    // [0] Text editor (None / JSON / Raw / Form URL-Encoded).
     payloadEdit = new QTextEdit(bodyTab);
     payloadEdit->setPlaceholderText("{\n  \"key\": \"value\"\n}");
     payloadEdit->setObjectName("codeEditor");
-    bodyLayout->addWidget(bodyTypeCombo, 0, Qt::AlignLeft);
-    bodyLayout->addWidget(payloadEdit, 1);
+    bodyStack->addWidget(payloadEdit);
+
+    // [1] Multipart form-data: text fields + file attachments.
+    QWidget *multipartPage = new QWidget(bodyTab);
+    QVBoxLayout *mpLayout = new QVBoxLayout(multipartPage);
+    mpLayout->setContentsMargins(0, 0, 0, 0);
+    multipartFields = new UiComponents::KeyValueList("Form Fields", multipartPage);
+    fileAttachList = new UiComponents::FileAttachmentList(multipartPage);
+    mpLayout->addWidget(multipartFields, 1);
+    mpLayout->addWidget(fileAttachList, 1);
+    bodyStack->addWidget(multipartPage);
+
+    // [2] Binary file: single file picker.
+    QWidget *binaryPage = new QWidget(bodyTab);
+    QHBoxLayout *binLayout = new QHBoxLayout(binaryPage);
+    binLayout->setContentsMargins(0, 0, 0, 0);
+    binaryPathEdit = new QLineEdit(binaryPage);
+    binaryPathEdit->setPlaceholderText("No file selected — the raw file bytes are sent as the body");
+    binaryPathEdit->setReadOnly(true);
+    QPushButton *binBrowse = new QPushButton("Browse…", binaryPage);
+    binBrowse->setObjectName("addFieldButton");
+    connect(binBrowse, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, "Choose file to upload");
+        if (!path.isEmpty()) binaryPathEdit->setText(path);
+    });
+    binLayout->addWidget(binaryPathEdit, 1);
+    binLayout->addWidget(binBrowse);
+    QWidget *binaryWrap = new QWidget(bodyTab);
+    QVBoxLayout *binWrap = new QVBoxLayout(binaryWrap);
+    binWrap->setContentsMargins(0, 0, 0, 0);
+    binWrap->addWidget(binaryPage);
+    binWrap->addStretch();
+    bodyStack->addWidget(binaryWrap);
+
+    bodyLayout->addWidget(bodyStack, 1);
+
+    auto updateBodyStack = [this](const QString &type) {
+        if (type == "Multipart Form")      bodyStack->setCurrentIndex(1);
+        else if (type == "Binary File")    bodyStack->setCurrentIndex(2);
+        else                               bodyStack->setCurrentIndex(0);
+    };
+    connect(bodyTypeCombo, &QComboBox::currentTextChanged, this, updateBodyStack);
+    updateBodyStack(bodyTypeCombo->currentText());
+
     tabs->addTab(bodyTab, "Body");
 
     // Authorization tab.
@@ -398,12 +661,29 @@ QWidget *MainWindow::createRequestPage() {
     respHeader->addWidget(respSizeLabel);
     respLayout->addLayout(respHeader);
 
+    // Body / Response Headers / Request Headers tabs.
+    QTabWidget *respTabs = new QTabWidget(respCard);
+
     respBodyEdit = new QTextEdit(respCard);
     respBodyEdit->setReadOnly(true);
     respBodyEdit->setObjectName("codeEditor");
     respBodyEdit->setMinimumHeight(150);
     respBodyEdit->setPlaceholderText("Response body will appear here after you press Send.");
-    respLayout->addWidget(respBodyEdit);
+    respTabs->addTab(respBodyEdit, "Body");
+
+    respHeadersEdit = new QTextEdit(respCard);
+    respHeadersEdit->setReadOnly(true);
+    respHeadersEdit->setObjectName("codeEditor");
+    respHeadersEdit->setPlaceholderText("Response headers will appear here after you press Send.");
+    respTabs->addTab(respHeadersEdit, "Response Headers");
+
+    reqHeadersEdit = new QTextEdit(respCard);
+    reqHeadersEdit->setReadOnly(true);
+    reqHeadersEdit->setObjectName("codeEditor");
+    reqHeadersEdit->setPlaceholderText("The headers sent with the request will appear here.");
+    respTabs->addTab(reqHeadersEdit, "Request Headers");
+
+    respLayout->addWidget(respTabs);
 
     layout->addWidget(respCard, 1);
     return page;
@@ -457,11 +737,17 @@ QWidget *MainWindow::createResultsPage() {
     resultsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     resultsTable->setAlternatingRowColors(true);
 
+    QHBoxLayout *actions = new QHBoxLayout();
     QPushButton *clearResults = new QPushButton("Clear History", page);
+    QPushButton *exportCsv = new QPushButton("Export CSV…", page);
     connect(clearResults, &QPushButton::clicked, this, [this]() { resultsTable->setRowCount(0); });
+    connect(exportCsv, &QPushButton::clicked, this, &MainWindow::exportResultsCsv);
+    actions->addWidget(clearResults);
+    actions->addWidget(exportCsv);
+    actions->addStretch();
 
     layout->addWidget(resultsTable, 1);
-    layout->addWidget(clearResults, 0, Qt::AlignLeft);
+    layout->addLayout(actions);
     return page;
 }
 
@@ -651,18 +937,63 @@ QString MainWindow::buildStyleSheet() const {
 // --- Actions -------------------------------------------------------------
 TestConfig MainWindow::collectConfig() const {
     TestConfig config;
-    config.url = endpointEdit->text();
-    config.method = methodCombo->currentText();
     config.threadCount = threadCountSpin->value();
     config.userCount = userCountSpin->value();
     config.loadRate = loadSpin->value();
     config.duration = durationSpin->value();
+    config.strategy = strategyCombo->currentText();
+    config.rampUp = rampUpSpin->value();
     config.headers = headersList->items();
-    config.payload = (bodyTypeCombo->currentText() == "None") ? QString() : payloadEdit->toPlainText();
     config.authType = authTypeCombo->currentText();
     config.authUser = authUserEdit->text();
     config.authPass = authPassEdit->text();
     config.authToken = authTokenEdit->text();
+
+    // Single-endpoint request definition.
+    RequestSpec &req = config.request;
+    req.name = "Primary";
+    req.url = endpointEdit->text();
+    req.method = methodCombo->currentText();
+    req.bodyType = bodyTypeCombo->currentText();
+    if (req.bodyType == "Multipart Form") {
+        req.formFields = multipartFields->items();
+        for (const auto &f : fileAttachList->items())
+            req.files.append(FileAttachment{f.first, f.second});
+    } else if (req.bodyType == "Binary File") {
+        req.filePath = binaryPathEdit->text();
+    } else if (req.bodyType != "None") {
+        req.payload = payloadEdit->toPlainText();
+    }
+
+    // Optional multi-endpoint scenario.
+    if (useRoutesCheck->isChecked()) {
+        for (int r = 0; r < routesTable->rowCount(); ++r) {
+            RequestSpec route;
+            if (auto *nameItem = routesTable->item(r, 0))
+                route.name = nameItem->text();
+            if (auto *mc = qobject_cast<QComboBox *>(routesTable->cellWidget(r, 1)))
+                route.method = mc->currentText();
+            if (auto *urlItem = routesTable->item(r, 2)) {
+                route.url = urlItem->text();
+                route.payload = urlItem->data(Qt::UserRole).toString();
+                const QString bt = urlItem->data(Qt::UserRole + 1).toString();
+                route.bodyType = bt.isEmpty() ? QStringLiteral("None") : bt;
+            }
+            if (auto *wItem = routesTable->item(r, 3))
+                route.weight = qMax(1, wItem->text().toInt());
+            if (!route.url.isEmpty())
+                config.routes.append(route);
+        }
+    }
+
+    // Virtual-network / source-IP binding.
+    config.network.bindEnabled = bindEnabledCheck->isChecked();
+    config.network.mode = netModeCombo->currentText();
+    config.network.rotation = rotationCombo->currentText();
+    for (int i = 0; i < sourceIpList->count(); ++i)
+        if (sourceIpList->item(i)->checkState() == Qt::Checked)
+            config.network.sourceIps << sourceIpList->item(i)->text();
+
     return config;
 }
 
@@ -698,6 +1029,16 @@ void MainWindow::onSingleResponse(const SingleResponse &resp) {
     respTimeLabel->setText(QString("⏱ %1 ms").arg(resp.latencyMs));
     respSizeLabel->setText(QString("⤓ %1 B").arg(resp.sizeBytes));
     respBodyEdit->setPlainText(resp.error.isEmpty() ? resp.body : resp.error);
+
+    const auto formatHeaders = [](const QList<QPair<QString, QString>> &headers) {
+        if (headers.isEmpty()) return QStringLiteral("(none)");
+        QString out;
+        for (const auto &h : headers)
+            out += h.first + ": " + h.second + "\n";
+        return out;
+    };
+    respHeadersEdit->setPlainText(formatHeaders(resp.responseHeaders));
+    reqHeadersEdit->setPlainText(formatHeaders(resp.requestHeaders));
 }
 
 void MainWindow::onTestFinished() {
@@ -709,10 +1050,16 @@ void MainWindow::onTestFinished() {
     // Append a row to the Results history table.
     const int row = resultsTable->rowCount();
     resultsTable->insertRow(row);
+    const QString endpointLabel = m_lastConfig.routes.isEmpty()
+        ? m_lastConfig.request.url
+        : QString("Scenario · %1 routes").arg(m_lastConfig.routes.size());
+    const QString methodLabel = m_lastConfig.routes.isEmpty()
+        ? m_lastConfig.request.method
+        : QStringLiteral("MIXED");
     const QStringList cells = {
         QDateTime::currentDateTime().toString("hh:mm:ss"),
-        m_lastConfig.url,
-        m_lastConfig.method,
+        endpointLabel,
+        methodLabel,
         QString::number(m_lastMetrics.totalRequests),
         QString::number(m_lastMetrics.successRequests),
         QString::number(m_lastMetrics.failedRequests),
@@ -730,7 +1077,9 @@ void MainWindow::onMetricsUpdated(const TestMetrics &m) {
     m_metricCards["avg"]->setValue(QString::number(m.avgLatency, 'f', 1) + " ms");
     m_metricCards["min"]->setValue(QString::number(m.minLatency, 'f', 0) + " ms");
     m_metricCards["max"]->setValue(QString::number(m.maxLatency, 'f', 0) + " ms");
+    m_metricCards["p50"]->setValue(QString::number(m.p50Latency, 'f', 0) + " ms");
     m_metricCards["p95"]->setValue(QString::number(m.p95Latency, 'f', 0) + " ms");
+    m_metricCards["p99"]->setValue(QString::number(m.p99Latency, 'f', 0) + " ms");
     m_metricCards["rps"]->setValue(QString::number(m.throughput, 'f', 1));
     m_metricCards["total"]->setValue(QString::number(m.totalRequests));
     m_metricCards["success"]->setValue(QString::number(m.successRequests));
@@ -784,5 +1133,198 @@ void MainWindow::exportLogs() {
         QTextStream out(&file);
         out << logArea->toPlainText();
         addLog("Logs exported to " + path);
+    }
+}
+
+void MainWindow::exportResultsCsv() {
+    const QString path = QFileDialog::getSaveFileName(this, "Export Results",
+                                                      "performancelab-results.csv", "CSV Files (*.csv)");
+    if (path.isEmpty()) return;
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) return;
+
+    QTextStream out(&file);
+    // Header row.
+    QStringList headers;
+    for (int c = 0; c < resultsTable->columnCount(); ++c)
+        headers << resultsTable->horizontalHeaderItem(c)->text();
+    out << headers.join(',') << '\n';
+
+    // Data rows (quote each cell to stay CSV-safe).
+    for (int r = 0; r < resultsTable->rowCount(); ++r) {
+        QStringList cells;
+        for (int c = 0; c < resultsTable->columnCount(); ++c) {
+            const QTableWidgetItem *item = resultsTable->item(r, c);
+            QString text = item ? item->text() : QString();
+            text.replace('"', "\"\"");
+            cells << '"' + text + '"';
+        }
+        out << cells.join(',') << '\n';
+    }
+    addLog("Results exported to " + path);
+}
+
+// --- Routes & scenario import/export -------------------------------------
+void MainWindow::addRouteRow(const QString &name, const QString &method,
+                             const QString &url, int weight) {
+    const int row = routesTable->rowCount();
+    routesTable->insertRow(row);
+    routesTable->setItem(row, 0, new QTableWidgetItem(name));
+
+    auto *methodCell = new QComboBox(routesTable);
+    methodCell->addItems({"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"});
+    methodCell->setCurrentText(method);
+    routesTable->setCellWidget(row, 1, methodCell);
+
+    routesTable->setItem(row, 2, new QTableWidgetItem(url));
+    routesTable->setItem(row, 3, new QTableWidgetItem(QString::number(weight)));
+}
+
+// Parses scenario duration strings like "30m", "5m", "90s", "2h", or "60".
+static int parseDurationSeconds(const QString &raw) {
+    const QString t = raw.trimmed();
+    if (t.isEmpty()) return 0;
+    if (t.back().isDigit()) return t.toInt();
+    bool ok = false;
+    const double num = t.left(t.size() - 1).toDouble(&ok);
+    if (!ok) return 0;
+    switch (t.back().toLower().toLatin1()) {
+        case 'h': return static_cast<int>(num * 3600);
+        case 'm': return static_cast<int>(num * 60);
+        case 's': return static_cast<int>(num);
+        default:  return static_cast<int>(num);
+    }
+}
+
+void MainWindow::importScenario() {
+    const QString path = QFileDialog::getOpenFileName(this, "Import Scenario",
+                                                      QString(), "JSON Files (*.json);;All Files (*)");
+    if (path.isEmpty()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, "Import Scenario", "Could not open the selected file.");
+        return;
+    }
+
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        QMessageBox::warning(this, "Import Scenario",
+                             "Invalid scenario JSON: " + err.errorString());
+        return;
+    }
+    const QJsonObject root = doc.object();
+
+    if (root.contains("virtualUsers"))
+        userCountSpin->setValue(root.value("virtualUsers").toInt(userCountSpin->value()));
+    if (root.contains("duration"))
+        durationSpin->setValue(parseDurationSeconds(root.value("duration").toString()));
+    if (root.contains("rampUp")) {
+        const int ramp = parseDurationSeconds(root.value("rampUp").toString());
+        rampUpSpin->setValue(ramp);
+        if (ramp > 0) strategyCombo->setCurrentText("Ramp-Up");
+    }
+    if (root.contains("strategy")) {
+        const QString s = root.value("strategy").toString();
+        const int idx = strategyCombo->findText(s, Qt::MatchFixedString);
+        if (idx >= 0) strategyCombo->setCurrentIndex(idx);
+    }
+
+    // Auth block (best-effort mapping onto the Authorization tab).
+    const QJsonObject auth = root.value("auth").toObject();
+    if (!auth.isEmpty()) {
+        const QString type = auth.value("type").toString().toLower();
+        if (type == "jwt" || type == "bearer") authTypeCombo->setCurrentText("Bearer Token");
+        else if (type == "basic")              authTypeCombo->setCurrentText("Basic Auth");
+        if (auth.contains("token")) authTokenEdit->setText(auth.value("token").toString());
+    }
+
+    // Endpoints become weighted routes.
+    const QJsonArray endpoints = root.value("endpoints").toArray();
+    if (!endpoints.isEmpty()) {
+        routesTable->setRowCount(0);
+        for (const QJsonValue &v : endpoints) {
+            const QJsonObject ep = v.toObject();
+            const QString name   = ep.value("name").toString();
+            const QString method = ep.value("method").toString("GET");
+            const QString url    = ep.value("url").toString();
+            const int weight     = ep.value("weight").toInt(1);
+            addRouteRow(name, method, url, weight);
+
+            // Stash an optional body on the URL cell for round-tripping.
+            if (ep.contains("body")) {
+                const QJsonValue body = ep.value("body");
+                QString bodyStr;
+                if (body.isObject())
+                    bodyStr = QString::fromUtf8(QJsonDocument(body.toObject()).toJson(QJsonDocument::Compact));
+                else if (body.isArray())
+                    bodyStr = QString::fromUtf8(QJsonDocument(body.toArray()).toJson(QJsonDocument::Compact));
+                else
+                    bodyStr = body.toString();
+
+                if (auto *urlItem = routesTable->item(routesTable->rowCount() - 1, 2)) {
+                    urlItem->setData(Qt::UserRole, bodyStr);
+                    urlItem->setData(Qt::UserRole + 1, QStringLiteral("JSON"));
+                }
+            }
+        }
+        useRoutesCheck->setChecked(true);
+        navigateTo(PageId::Routes);
+    }
+
+    addLog(QString("⬆ Imported scenario \"%1\" (%2 endpoints) from %3")
+               .arg(root.value("name").toString("scenario"))
+               .arg(endpoints.size()).arg(path));
+}
+
+void MainWindow::exportScenario() {
+    const QString path = QFileDialog::getSaveFileName(this, "Export Scenario",
+                                                      "scenario.json", "JSON Files (*.json)");
+    if (path.isEmpty()) return;
+
+    const TestConfig cfg = collectConfig();
+
+    QJsonObject root;
+    root["name"] = "PerformanceLab Scenario";
+    root["virtualUsers"] = cfg.userCount;
+    root["duration"] = QString::number(cfg.duration) + "s";
+    root["rampUp"] = QString::number(cfg.rampUp) + "s";
+    root["strategy"] = cfg.strategy;
+
+    QJsonArray endpoints;
+    const QVector<RequestSpec> specs = cfg.routes.isEmpty()
+        ? QVector<RequestSpec>{cfg.request} : cfg.routes;
+    for (const RequestSpec &spec : specs) {
+        QJsonObject ep;
+        ep["name"]   = spec.name;
+        ep["method"] = spec.method;
+        ep["url"]    = spec.url;
+        ep["weight"] = spec.weight;
+        if (!spec.payload.isEmpty()) {
+            const QJsonDocument bodyDoc = QJsonDocument::fromJson(spec.payload.toUtf8());
+            ep["body"] = bodyDoc.isNull() ? QJsonValue(spec.payload)
+                                          : (bodyDoc.isArray() ? QJsonValue(bodyDoc.array())
+                                                               : QJsonValue(bodyDoc.object()));
+        }
+        endpoints.append(ep);
+    }
+    root["endpoints"] = endpoints;
+
+    if (cfg.authType == "Bearer Token") {
+        QJsonObject auth;
+        auth["type"] = "jwt";
+        auth["token"] = cfg.authToken;
+        root["auth"] = auth;
+    } else if (cfg.authType == "Basic Auth") {
+        QJsonObject auth;
+        auth["type"] = "basic";
+        root["auth"] = auth;
+    }
+
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        addLog("⬇ Scenario exported to " + path);
     }
 }

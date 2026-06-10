@@ -33,6 +33,8 @@
 enum class PageId {
     Dashboard = 0,
     LoadTest,
+    Routes,
+    Network,
     Request,
     Metrics,
     Results,
@@ -101,6 +103,8 @@ inline QVector<NavItem> defaultNavItems() {
     return {
             {"\uf015", "Dashboard", PageId::Dashboard}, // fa-home
             {"\uf0e7", "Load Test", PageId::LoadTest},  // fa-bolt
+            {"\uf4d7", "Routes",    PageId::Routes},    // fa-route
+            {"\uf6ff", "Network",   PageId::Network},   // fa-network-wired
             {"\uf544", "Request",   PageId::Request},   // fa-paper-plane
             {"\uf080", "Metrics",   PageId::Metrics},   // fa-chart-bar
             {"\uf15c", "Results",   PageId::Results},   // fa-file-alt

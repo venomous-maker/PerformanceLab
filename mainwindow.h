@@ -20,10 +20,12 @@
 #include <QTableWidget>
 #include <QCheckBox>
 #include <QRadioButton>
+#include <QListWidget>
 #include <QMap>
 #include "uicomponents.h"
 #include "testservice.h"
 #include "systemmonitor.h"
+#include "networkmanager.h"
 #include "theme.h"
 
 class MainWindow : public QMainWindow {
@@ -41,6 +43,11 @@ private slots:
     void sendSingle();
     void clearLogs();
     void exportLogs();
+    void exportResultsCsv();
+    void addRouteRow(const QString &name = QString(), const QString &method = "GET",
+                     const QString &url = QString(), int weight = 1);
+    void importScenario();
+    void exportScenario();
     void onMetricsUpdated(const TestMetrics &metrics);
     void onTestFinished();
     void onSingleResponse(const SingleResponse &response);
@@ -52,15 +59,18 @@ private:
     // Services
     TestService *m_testService;
     SystemMonitor *m_sysMonitor;
+    NetworkManager *m_netManager;
 
     // Shell
     QStackedWidget *m_stack;
     QButtonGroup *m_navGroup;
     QLabel *m_pageTitle;
     QLabel *m_pageSubtitle;
-    Palette m_palette;
+    // Declared before m_palette: m_palette's initializer reads m_accent, and
+    // members initialise in declaration order.
     QString m_accent = PL_ACCENT_GREEN;
     bool m_isDarkMode = true;
+    Palette m_palette;
 
     // Config inputs
     QLineEdit *endpointEdit;
@@ -69,10 +79,16 @@ private:
     QSpinBox *userCountSpin;
     QSpinBox *loadSpin;
     QSpinBox *durationSpin;
+    QComboBox *strategyCombo;
+    QSpinBox *rampUpSpin;
     UiComponents::KeyValueList *headersList;
     UiComponents::KeyValueList *paramsList;
     QTextEdit *payloadEdit;
     QComboBox *bodyTypeCombo;
+    QStackedWidget *bodyStack;
+    UiComponents::KeyValueList *multipartFields;
+    UiComponents::FileAttachmentList *fileAttachList;
+    QLineEdit *binaryPathEdit;
     QComboBox *authTypeCombo;
     QLineEdit *authTokenEdit;
     QLineEdit *authUserEdit;
@@ -85,6 +101,8 @@ private:
     QLabel *respTimeLabel;
     QLabel *respSizeLabel;
     QTextEdit *respBodyEdit;
+    QTextEdit *respHeadersEdit;
+    QTextEdit *reqHeadersEdit;
     QPushButton *sendButton;
 
     // Global actions
@@ -109,6 +127,20 @@ private:
     UiComponents::RealTimeGraph *latencyGraph;
     UiComponents::RealTimeGraph *throughputGraph;
 
+    // Routes (multi-endpoint scenario)
+    QTableWidget *routesTable;
+    QCheckBox *useRoutesCheck;
+
+    // Network (virtual network / source-IP binding)
+    QCheckBox *bindEnabledCheck;
+    QComboBox *netModeCombo;
+    QComboBox *rotationCombo;
+    QListWidget *sourceIpList;
+    QComboBox *ifaceCombo;
+    QLineEdit *macvlanNameEdit;
+    QLineEdit *aliasCidrEdit;
+    QLabel *netHelperLabel;
+
     // Results
     QTableWidget *resultsTable;
     TestConfig m_lastConfig;
@@ -128,14 +160,17 @@ private:
     QWidget *buildHeaderBar();
     QWidget *createDashboardPage();
     QWidget *createLoadTestPage();
+    QWidget *createRoutesPage();
+    QWidget *createNetworkPage();
     QWidget *createRequestPage();
+    void refreshSourceIps();
     QWidget *createMetricsPage();
     QWidget *createResultsPage();
     QWidget *createLogsPage();
     QWidget *createSettingsPage();
 
-    TestConfig collectConfig() const;
-    QString buildStyleSheet() const;
+    [[nodiscard]]TestConfig collectConfig() const;
+    [[nodiscard]]QString buildStyleSheet() const;
     void refreshSystemStaticInfo();
 };
 

@@ -10,6 +10,8 @@
 #include <QLabel>
 #include <QScrollArea>
 #include <QMap>
+#include <QVector>
+#include <QPair>
 #include <QGroupBox>
 #include <QFrame>
 #include <QChartView>
@@ -96,6 +98,35 @@ public:
 private:
     QVBoxLayout *m_listLayout;
     QPushButton *m_addButton;
+};
+
+// One file attachment row: form field name + chosen file path + Browse/remove.
+class FileAttachmentField : public QWidget {
+    Q_OBJECT
+public:
+    explicit FileAttachmentField(QWidget *parent = nullptr);
+    [[nodiscard]] QString fieldName() const;
+    [[nodiscard]] QString filePath() const;
+
+signals:
+    void removed();
+
+private:
+    QLineEdit *m_fieldEdit;
+    QLineEdit *m_pathEdit;
+};
+
+// List of file attachments for multipart/form-data uploads.
+class FileAttachmentList : public QWidget {
+    Q_OBJECT
+public:
+    explicit FileAttachmentList(QWidget *parent = nullptr);
+    void addAttachment();
+    [[nodiscard]] QVector<QPair<QString, QString>> items() const; // {fieldName, filePath}
+    void clear();
+
+private:
+    QVBoxLayout *m_listLayout;
 };
 
 // Large coloured metric readout used on the Metrics page.

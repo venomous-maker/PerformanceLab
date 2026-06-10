@@ -23,6 +23,10 @@ add_executable(PerformanceLab
         uicomponents.h
         testservice.cpp
         testservice.h
+        boundhttpclient.cpp
+        boundhttpclient.h
+        networkmanager.cpp
+        networkmanager.h
         systemmonitor.cpp
         systemmonitor.h
         theme.h

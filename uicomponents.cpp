@@ -4,6 +4,7 @@
 #include <QPainterPath>
 #include <QConicalGradient>
 #include <QTimer>
+#include <QFileDialog>
 #include <QtMath>
 
 namespace UiComponents {
@@ -262,6 +263,89 @@ void KeyValueList::clear() {
     while ((child = m_listLayout->takeAt(0)) != nullptr) {
         if (child->widget())
             child->widget()->deleteLater();
+        delete child;
+    }
+    m_listLayout->addStretch();
+}
+
+// --- FileAttachmentField ---
+FileAttachmentField::FileAttachmentField(QWidget *parent)
+    : QWidget(parent) {
+    auto *layout = new QHBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+
+    m_fieldEdit = new QLineEdit(this);
+    m_fieldEdit->setPlaceholderText("Field name");
+    m_fieldEdit->setText("file");
+
+    m_pathEdit = new QLineEdit(this);
+    m_pathEdit->setPlaceholderText("No file selected");
+    m_pathEdit->setReadOnly(true);
+
+    auto *browse = new QPushButton("Browse…", this);
+    browse->setObjectName("addFieldButton");
+    auto *remove = new QPushButton("×", this);
+    remove->setFixedWidth(32);
+    remove->setObjectName("removeFieldButton");
+
+    layout->addWidget(m_fieldEdit, 1);
+    layout->addWidget(m_pathEdit, 2);
+    layout->addWidget(browse);
+    layout->addWidget(remove);
+
+    connect(browse, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, "Choose file to upload");
+        if (!path.isEmpty()) m_pathEdit->setText(path);
+    });
+    connect(remove, &QPushButton::clicked, this, &FileAttachmentField::removed);
+}
+
+QString FileAttachmentField::fieldName() const { return m_fieldEdit->text(); }
+QString FileAttachmentField::filePath() const { return m_pathEdit->text(); }
+
+// --- FileAttachmentList ---
+FileAttachmentList::FileAttachmentList(QWidget *parent)
+    : QWidget(parent) {
+    auto *mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+
+    auto *title = new QLabel("File Attachments", this);
+    title->setObjectName("sectionLabel");
+    mainLayout->addWidget(title);
+
+    QWidget *container = new QWidget(this);
+    m_listLayout = new QVBoxLayout(container);
+    m_listLayout->setContentsMargins(0, 0, 0, 0);
+    m_listLayout->addStretch();
+    mainLayout->addWidget(container);
+
+    auto *addButton = new QPushButton("+ Add File", this);
+    addButton->setObjectName("addFieldButton");
+    connect(addButton, &QPushButton::clicked, this, &FileAttachmentList::addAttachment);
+    mainLayout->addWidget(addButton, 0, Qt::AlignLeft);
+}
+
+void FileAttachmentList::addAttachment() {
+    auto *field = new FileAttachmentField(this);
+    m_listLayout->insertWidget(m_listLayout->count() - 1, field);
+    connect(field, &FileAttachmentField::removed, field, &QObject::deleteLater);
+}
+
+QVector<QPair<QString, QString>> FileAttachmentList::items() const {
+    QVector<QPair<QString, QString>> result;
+    for (int i = 0; i < m_listLayout->count(); ++i) {
+        if (auto *field = qobject_cast<FileAttachmentField *>(m_listLayout->itemAt(i)->widget())) {
+            if (!field->filePath().isEmpty())
+                result.append({field->fieldName(), field->filePath()});
+        }
+    }
+    return result;
+}
+
+void FileAttachmentList::clear() {
+    QLayoutItem *child;
+    while ((child = m_listLayout->takeAt(0)) != nullptr) {
+        if (child->widget()) child->widget()->deleteLater();
         delete child;
     }
     m_listLayout->addStretch();
