@@ -32,6 +32,7 @@
 // Identifies each page in the QStackedWidget. Kept in sync with the sidebar.
 enum class PageId {
     Dashboard = 0,
+    Processes,
     LoadTest,
     Routes,
     Network,
@@ -102,6 +103,7 @@ struct TestRunSummary {
 inline QVector<NavItem> defaultNavItems() {
     return {
             {"\uf015", "Dashboard", PageId::Dashboard}, // fa-home
+            {"\uf2db", "Processes", PageId::Processes}, // fa-microchip
             {"\uf0e7", "Load Test", PageId::LoadTest},  // fa-bolt
             {"\uf4d7", "Routes",    PageId::Routes},    // fa-route
             {"\uf6ff", "Network",   PageId::Network},   // fa-network-wired
