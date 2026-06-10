@@ -12,6 +12,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMessageBox>
+#include <csignal>
 
 // ---------------------------------------------------------------------------
 // Per-page header text, indexed by PageId.
@@ -19,6 +20,7 @@
 struct PageMeta { QString title; QString subtitle; };
 static const PageMeta kPageMeta[] = {
     {"Dashboard",  "Live system resources & test overview"},
+    {"Processes",  "Running processes — search, stop & kill"},
     {"Load Test",  "Configure the load profile for your run"},
     {"Routes",     "Define multi-endpoint scenarios & weighted traffic"},
     {"Network",    "Virtual network & source-IP binding (owned IPs only)"},
@@ -90,6 +92,7 @@ void MainWindow::setupUi() {
 
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(createDashboardPage());
+    m_stack->addWidget(createProcessesPage());
     m_stack->addWidget(createLoadTestPage());
     m_stack->addWidget(createRoutesPage());
     m_stack->addWidget(createNetworkPage());
@@ -212,10 +215,13 @@ QWidget *MainWindow::createDashboardPage() {
     cpuGauge->setCaption("usage");
     memGauge = new UiComponents::CircularGauge("Memory", PL_ACCENT_GREEN, page);
     memGauge->setCaption("used");
+    diskGauge = new UiComponents::CircularGauge("Disk", PL_ACCENT_PURPLE, page);
+    diskGauge->setCaption("used");
     errGauge = new UiComponents::CircularGauge("Error Rate", PL_COLOR_ERROR, page);
     errGauge->setCaption("of requests");
     gaugeLayout->addWidget(cpuGauge);
     gaugeLayout->addWidget(memGauge);
+    gaugeLayout->addWidget(diskGauge);
     gaugeLayout->addWidget(errGauge);
     layout->addWidget(gaugeCard);
 
@@ -245,6 +251,137 @@ QWidget *MainWindow::createDashboardPage() {
     layout->addStretch();
     scroll->setWidget(page);
     return scroll;
+}
+
+// --- Processes page ------------------------------------------------------
+QWidget *MainWindow::createProcessesPage() {
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(14);
+
+    // Toolbar: search + refresh + auto-refresh.
+    QHBoxLayout *toolbar = new QHBoxLayout();
+    procSearch = new QLineEdit(page);
+    procSearch->setPlaceholderText("🔍  Filter by name or PID…");
+    procSearch->setClearButtonEnabled(true);
+    QPushButton *refreshBtn = new QPushButton("↻ Refresh", page);
+    procAutoRefresh = new QCheckBox("Auto", page);
+    procAutoRefresh->setChecked(true);
+    procAutoRefresh->setToolTip("Refresh the list every 3 seconds");
+    toolbar->addWidget(procSearch, 1);
+    toolbar->addWidget(refreshBtn);
+    toolbar->addWidget(procAutoRefresh);
+    layout->addLayout(toolbar);
+
+    // Process table.
+    procTable = new QTableWidget(0, 5, page);
+    procTable->setHorizontalHeaderLabels({"PID", "Name", "State", "Memory", "Threads"});
+    QHeaderView *ph = procTable->horizontalHeader();
+    ph->setSectionResizeMode(1, QHeaderView::Stretch);
+    ph->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    procTable->verticalHeader()->setVisible(false);
+    procTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    procTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    procTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    procTable->setAlternatingRowColors(true);
+    procTable->setSortingEnabled(true);
+    layout->addWidget(procTable, 1);
+
+    // Action buttons.
+    QHBoxLayout *actions = new QHBoxLayout();
+    QPushButton *stopBtn   = new QPushButton("⏸ Stop (SIGSTOP)", page);
+    QPushButton *contBtn   = new QPushButton("▶ Resume (SIGCONT)", page);
+    QPushButton *termBtn   = new QPushButton("✖ Terminate (SIGTERM)", page);
+    QPushButton *killBtn   = new QPushButton("☠ Force Kill (SIGKILL)", page);
+    killBtn->setObjectName("stopButton");
+    actions->addWidget(stopBtn);
+    actions->addWidget(contBtn);
+    actions->addWidget(termBtn);
+    actions->addStretch();
+    actions->addWidget(killBtn);
+    layout->addLayout(actions);
+
+    connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshProcesses);
+    connect(procSearch, &QLineEdit::textChanged, this, &MainWindow::refreshProcesses);
+    connect(stopBtn, &QPushButton::clicked, this, [this]() { signalSelectedProcess(SIGSTOP, "stop"); });
+    connect(contBtn, &QPushButton::clicked, this, [this]() { signalSelectedProcess(SIGCONT, "resume"); });
+    connect(termBtn, &QPushButton::clicked, this, [this]() { signalSelectedProcess(SIGTERM, "terminate"); });
+    connect(killBtn, &QPushButton::clicked, this, [this]() { signalSelectedProcess(SIGKILL, "kill"); });
+
+    m_procTimer = new QTimer(this);
+    connect(m_procTimer, &QTimer::timeout, this, [this]() {
+        if (procAutoRefresh->isChecked() && m_stack->currentIndex() == static_cast<int>(PageId::Processes))
+            refreshProcesses();
+    });
+    m_procTimer->start(3000);
+
+    refreshProcesses();
+    return page;
+}
+
+void MainWindow::refreshProcesses() {
+    const QString filter = procSearch->text().trimmed();
+
+    // Preserve selection (by PID) and sort across the rebuild.
+    int selectedPid = -1;
+    if (procTable->currentRow() >= 0)
+        if (auto *item = procTable->item(procTable->currentRow(), 0))
+            selectedPid = item->text().toInt();
+
+    procTable->setSortingEnabled(false);
+    procTable->setRowCount(0);
+
+    for (const ProcessInfo &p : SystemMonitor::listProcesses()) {
+        if (!filter.isEmpty() &&
+            !p.name.contains(filter, Qt::CaseInsensitive) &&
+            !QString::number(p.pid).contains(filter))
+            continue;
+
+        const int row = procTable->rowCount();
+        procTable->insertRow(row);
+
+        auto *pidItem = new QTableWidgetItem;
+        pidItem->setData(Qt::DisplayRole, p.pid);            // int → numeric sort
+        auto *memItem = new QTableWidgetItem;
+        memItem->setData(Qt::DisplayRole, qRound(p.memMB));  // MB, numeric sort
+        memItem->setText(QString("%1 MB").arg(qRound(p.memMB)));
+        auto *thrItem = new QTableWidgetItem;
+        thrItem->setData(Qt::DisplayRole, p.threads);
+
+        procTable->setItem(row, 0, pidItem);
+        procTable->setItem(row, 1, new QTableWidgetItem(p.name));
+        procTable->setItem(row, 2, new QTableWidgetItem(SystemMonitor::stateDescription(p.state)));
+        procTable->setItem(row, 3, memItem);
+        procTable->setItem(row, 4, thrItem);
+
+        if (p.pid == selectedPid)
+            procTable->selectRow(row);
+    }
+    procTable->setSortingEnabled(true);
+}
+
+void MainWindow::signalSelectedProcess(int sig, const QString &actionLabel) {
+    const int row = procTable->currentRow();
+    if (row < 0) {
+        addLog("Select a process first.");
+        return;
+    }
+    const int pid = procTable->item(row, 0)->text().toInt();
+    const QString name = procTable->item(row, 1)->text();
+
+    const auto reply = QMessageBox::question(this, "Confirm " + actionLabel,
+        QString("%1 process \"%2\" (PID %3)?")
+            .arg(actionLabel.left(1).toUpper() + actionLabel.mid(1), name).arg(pid),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (reply != QMessageBox::Yes) return;
+
+    if (SystemMonitor::sendSignal(pid, sig))
+        addLog(QString("✓ Sent %1 to \"%2\" (PID %3).").arg(actionLabel, name).arg(pid));
+    else
+        addLog(QString("✗ Failed to %1 \"%2\" (PID %3) — permission denied? Try running with elevated rights.")
+                   .arg(actionLabel, name).arg(pid));
+    refreshProcesses();
 }
 
 // --- Load Test page ------------------------------------------------------
@@ -831,12 +968,13 @@ void MainWindow::applyTheme() {
     m_palette = m_isDarkMode ? Palette::dark(m_accent) : Palette::light(m_accent);
     setStyleSheet(buildStyleSheet());
 
-    for (auto *gauge : {cpuGauge, memGauge, errGauge}) {
+    for (auto *gauge : {cpuGauge, memGauge, diskGauge, errGauge}) {
         if (!gauge) continue;
         gauge->setDark(m_isDarkMode);
     }
     if (cpuGauge) cpuGauge->setAccent(PL_ACCENT_BLUE);
     if (memGauge) memGauge->setAccent(m_accent);
+    if (diskGauge) diskGauge->setAccent(PL_ACCENT_PURPLE);
     if (errGauge) errGauge->setAccent(PL_COLOR_ERROR);
     if (latencyGraph) latencyGraph->setDark(m_isDarkMode);
     if (throughputGraph) throughputGraph->setDark(m_isDarkMode);
@@ -1102,6 +1240,10 @@ void MainWindow::onSystemSnapshot(const SystemSnapshot &snap) {
     memGauge->setCaption(QString("%1 / %2 MB")
                              .arg(qRound(snap.memUsedMB))
                              .arg(qRound(snap.memTotalMB)));
+    diskGauge->setValue(snap.diskPercent);
+    diskGauge->setCaption(QString("%1 / %2 GB")
+                              .arg(qRound(snap.diskUsedGB))
+                              .arg(qRound(snap.diskTotalGB)));
     uptimeValue->setText(SystemMonitor::formatUptime(snap.uptimeSec));
 }
 
